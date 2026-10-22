@@ -22,6 +22,7 @@ export const DEFAULT_PRODUCTIVITY_REVIEW_LONG_ACTIVE_HOURS = 6;
 export const DEFAULT_PRODUCTIVITY_REVIEW_HIGH_CHURN_HOURLY = 10;
 export const DEFAULT_PRODUCTIVITY_REVIEW_HIGH_CHURN_SIX_HOURS = 30;
 export const DEFAULT_PRODUCTIVITY_REVIEW_RESOLVED_SNOOZE_MS = 6 * 60 * 60 * 1000;
+export const PRODUCTIVITY_REVIEW_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out"] as const;
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
@@ -542,6 +543,23 @@ export function productivityReviewService(db: Db, deps?: { enqueueWakeup?: Enque
   ) {
     const existing = await findOpenProductivityReview(evidence.sourceIssue.companyId, evidence.sourceIssue.id);
     if (existing) {
+      // Fork fix (2026-10-22): this ran on every scheduler tick (~30s) per open review, with no
+      // limit — 1.1M refresh comments buried the board. Refresh at most once per interval.
+      const refreshCutoff = new Date(evidence.generatedAt.getTime() - PRODUCTIVITY_REVIEW_REFRESH_INTERVAL_MS);
+      const recentRefresh = await db
+        .select({ id: issueComments.id })
+        .from(issueComments)
+        .where(
+          and(
+            eq(issueComments.issueId, existing.id),
+            isNull(issueComments.authorAgentId),
+            isNull(issueComments.authorUserId),
+            gt(issueComments.createdAt, refreshCutoff),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (recentRefresh) return { kind: "existing" as const, reviewIssueId: existing.id };
       await issuesSvc.addComment(existing.id, buildRefreshComment(evidence, opts.prefix), {});
       await logActivity(db, {
         companyId: evidence.sourceIssue.companyId,

@@ -196,6 +196,16 @@ describeEmbeddedPostgres("productivity review service", () => {
       .from(issueComments)
       .where(eq(issueComments.issueId, reviews[0]!.id));
     expect(comments.some((comment) => comment.body.includes("Productivity review evidence refreshed"))).toBe(true);
+
+    // Fork fix: a later tick inside the refresh interval must not post another refresh comment.
+    const third = await service.reconcileProductivityReviews({ now: new Date(now.getTime() + 30_000), companyId: seeded.companyId });
+    expect(third.updated).toBe(0);
+    expect(third.existing).toBe(1);
+    const afterThird = await db
+      .select()
+      .from(issueComments)
+      .where(eq(issueComments.issueId, reviews[0]!.id));
+    expect(afterThird.filter((comment) => comment.body.includes("Productivity review evidence refreshed"))).toHaveLength(1);
   });
 
   it("creates a long-active review without enabling a continuation hold", async () => {
