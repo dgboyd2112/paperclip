@@ -76,6 +76,8 @@ export interface AdapterExecutionResult {
   retryNotBefore?: string | null;
   errorMeta?: Record<string, unknown>;
   usage?: UsageSummary;
+  /** Whether `usage` covers this run or the whole conversation. Unset: treated as a conversation total. */
+  usageBasis?: "per_run" | "session_cumulative" | null;
   /**
    * Legacy single session id output. Prefer `sessionParams` + `sessionDisplayId`.
    */
@@ -87,6 +89,8 @@ export interface AdapterExecutionResult {
   model?: string | null;
   billingType?: AdapterBillingType | null;
   costUsd?: number | null;
+  /** Whether `costUsd` covers this run or the whole conversation. Unset: booked as reported. */
+  costBasis?: "per_run" | "session_cumulative" | null;
   resultJson?: Record<string, unknown> | null;
   runtimeServices?: AdapterRuntimeServiceReport[];
   summary?: string | null;

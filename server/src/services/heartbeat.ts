@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNull, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS,
@@ -43,6 +43,7 @@ import type { AdapterExecutionResult, AdapterInvocationMeta, AdapterSessionCodec
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { parseObject, asBoolean, asNumber, appendWithByteCap, MAX_EXCERPT_BYTES } from "../adapters/utils.js";
 import { costService } from "./costs.js";
+import { chargeSessionCost, readReportedCostUsd } from "./session-cost.js";
 import { trackAgentFirstHeartbeat } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../telemetry.js";
 import { companySkillService } from "./company-skills.js";
@@ -2180,9 +2181,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     runId: string;
     sessionId: string | null;
     rawUsage: UsageTotals | null;
+    usageBasis: AdapterExecutionResult["usageBasis"];
   }) {
-    const { agentId, runId, sessionId, rawUsage } = input;
-    if (!sessionId || !rawUsage) {
+    const { agentId, runId, sessionId, rawUsage, usageBasis } = input;
+    if (!sessionId || !rawUsage || usageBasis === "per_run") {
       return {
         normalizedUsage: rawUsage,
         previousRawUsage: null as UsageTotals | null,
@@ -2197,6 +2199,36 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       previousRawUsage,
       derivedFromSessionTotals: previousRawUsage !== null,
     };
+  }
+
+  /** The cost to book for a run: only what it added when the adapter reports a conversation total. */
+  async function resolveRunCostUsd(
+    run: typeof heartbeatRuns.$inferSelect,
+    sessionId: string | null,
+    result: AdapterExecutionResult,
+  ) {
+    const totalUsd = result.costUsd;
+    if (result.costBasis !== "session_cumulative" || totalUsd == null || !sessionId) return totalUsd;
+
+    const earlierRuns = await db
+      .select({ usageJson: heartbeatRuns.usageJson })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.agentId, run.agentId),
+          eq(heartbeatRuns.sessionIdAfter, sessionId),
+          lt(heartbeatRuns.createdAt, run.createdAt),
+        ),
+      );
+    const baselineUsd = Math.max(0, ...earlierRuns.map((earlier) => readReportedCostUsd(earlier.usageJson)));
+    const { costUsd, counterRestarted } = chargeSessionCost(totalUsd, baselineUsd);
+    if (counterRestarted) {
+      logger.warn(
+        { runId: run.id, sessionId, totalUsd, baselineUsd },
+        "conversation cost counter restarted; booking the whole reported total",
+      );
+    }
+    return costUsd;
   }
 
   async function evaluateSessionCompaction(input: {
@@ -5641,8 +5673,16 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         runId: run.id,
         sessionId: nextSessionState.displayId ?? nextSessionState.legacySessionId,
         rawUsage,
+        usageBasis: adapterResult.usageBasis,
       });
       const normalizedUsage = sessionUsageResolution.normalizedUsage;
+      const runCostUsd = await resolveRunCostUsd(
+        run,
+        // The reported id: a run that clears its session still belongs to the conversation it resumed.
+        adapterResult.sessionDisplayId ?? adapterResult.sessionId
+          ?? nextSessionState.displayId ?? nextSessionState.legacySessionId,
+        adapterResult,
+      );
 
       let outcome: "succeeded" | "failed" | "cancelled" | "timed_out";
       const latestRun = await getRun(run.id);
@@ -5713,7 +5753,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               provider: readNonEmptyString(adapterResult.provider) ?? "unknown",
               biller: resolveLedgerBiller(adapterResult),
               model: readNonEmptyString(adapterResult.model) ?? "unknown",
-              ...(adapterResult.costUsd != null ? { costUsd: adapterResult.costUsd } : {}),
+              ...(runCostUsd != null ? { costUsd: runCostUsd } : {}),
+              ...(adapterResult.costBasis === "session_cumulative" && adapterResult.costUsd != null
+                ? { rawCostUsd: adapterResult.costUsd }
+                : {}),
               billingType: normalizeLedgerBillingType(adapterResult.billingType),
             } as Record<string, unknown>)
           : null;
@@ -5794,7 +5837,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
 
       if (finalizedRun) {
-        await updateRuntimeState(agent, finalizedRun, adapterResult, {
+        await updateRuntimeState(agent, finalizedRun, { ...adapterResult, costUsd: runCostUsd }, {
           legacySessionId: nextSessionState.legacySessionId,
         }, normalizedUsage);
         if (taskKey) {
