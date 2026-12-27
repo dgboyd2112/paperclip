@@ -131,6 +131,8 @@ export function visibleRunCostUsd(
   // (e.g., Claude CLI's total_cost_usd) so users see API-equivalent value even on subscription
   // billing. Callers that need to distinguish notional vs billed cost should inspect billingType
   // directly via runUsageBillingType().
+  // A booked cost of 0 is an answer: result.total_cost_usd is the whole conversation's total.
+  if (typeof usage?.costUsd === "number" && Number.isFinite(usage.costUsd)) return usage.costUsd;
   return readRunCostUsd(usage) || readRunCostUsd(result);
 }
 
