@@ -5678,7 +5678,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       const normalizedUsage = sessionUsageResolution.normalizedUsage;
       const runCostUsd = await resolveRunCostUsd(
         run,
-        nextSessionState.displayId ?? nextSessionState.legacySessionId,
+        // The reported id: a run that clears its session still belongs to the conversation it resumed.
+        adapterResult.sessionDisplayId ?? adapterResult.sessionId
+          ?? nextSessionState.displayId ?? nextSessionState.legacySessionId,
         adapterResult,
       );
 

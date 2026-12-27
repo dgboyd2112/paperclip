@@ -46,6 +46,7 @@ type FakeRun = {
   inputTokens?: number;
   outputTokens?: number;
   fail?: boolean;
+  clearSession?: boolean;
 };
 
 describeEmbeddedPostgres("cost and tokens of a resumed conversation", () => {
@@ -116,6 +117,7 @@ describeEmbeddedPostgres("cost and tokens of a resumed conversation", () => {
         outputTokens: fake.outputTokens ?? 10,
       },
       ...("costUsd" in fake ? { costUsd: fake.costUsd } : {}),
+      ...(fake.clearSession ? { clearSession: true } : {}),
       ...basis,
     }));
     const wake = await heartbeat.wakeup(agentId, {
@@ -181,6 +183,16 @@ describeEmbeddedPostgres("cost and tokens of a resumed conversation", () => {
     expect(failed.usageJson).toMatchObject({ costUsd: 0, rawCostUsd: 0 });
     expect(resumed.usageJson).toMatchObject({ costUsd: 1.5, rawCostUsd: 5.5 });
     expect(await bookedCents(agentId)).toBe(550);
+  }, 30_000);
+
+  it("books only the new cost of a resumed run that clears its session", async () => {
+    // claude_local returns clearSession when a run stops at the max-turns limit.
+    const agentId = await createAgent();
+    await runOnce(agentId, { costUsd: 40 });
+    const maxTurns = await runOnce(agentId, { costUsd: 42, clearSession: true });
+
+    expect(await bookedCents(agentId)).toBe(4200);
+    expect(maxTurns.usageJson).toMatchObject({ costUsd: 2, rawCostUsd: 42 });
   }, 30_000);
 
   it("books $0 when the total did not change", async () => {
