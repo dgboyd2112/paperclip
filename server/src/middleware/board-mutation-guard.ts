@@ -1,3 +1,4 @@
+import type { IncomingHttpHeaders } from "node:http";
 import type { Request, RequestHandler } from "express";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -16,10 +17,37 @@ function parseOrigin(value: string | undefined) {
   }
 }
 
-function trustedOriginsForRequest(req: Request) {
+/** An Express request, or the raw Node request of a websocket upgrade (no `.header()`, no `app`). */
+export type OriginCheckRequestLike = {
+  headers?: IncomingHttpHeaders;
+  header?: (name: string) => string | undefined;
+  socket?: { remoteAddress?: string };
+  app?: { get?: (name: string) => unknown };
+};
+
+export function readHeader(req: OriginCheckRequestLike, name: string): string | undefined {
+  if (typeof req.header === "function") return req.header(name);
+  const raw = req.headers?.[name.toLowerCase()];
+  return Array.isArray(raw) ? raw[0] : raw;
+}
+
+/** Only a peer that Express's `trust proxy` setting trusts may supply X-Forwarded-Host. */
+export function isTrustedProxyPeer(req: OriginCheckRequestLike): boolean {
+  const remoteAddress = req.socket?.remoteAddress;
+  const trustProxy = req.app?.get?.("trust proxy fn");
+  return Boolean(
+    remoteAddress
+      && typeof trustProxy === "function"
+      && trustProxy(remoteAddress, 0),
+  );
+}
+
+function trustedOriginsForRequest(req: OriginCheckRequestLike) {
   const origins = new Set(DEFAULT_DEV_ORIGINS.map((value) => value.toLowerCase()));
-  const forwardedHost = req.header("x-forwarded-host")?.split(",")[0]?.trim();
-  const host = forwardedHost || req.header("host")?.trim();
+  const forwardedHost = isTrustedProxyPeer(req)
+    ? readHeader(req, "x-forwarded-host")?.split(",")[0]?.trim()
+    : undefined;
+  const host = forwardedHost || readHeader(req, "host")?.trim();
   if (host) {
     origins.add(`http://${host}`.toLowerCase());
     origins.add(`https://${host}`.toLowerCase());
@@ -44,6 +72,20 @@ function isTrustedBoardMutationRequest(req: Request) {
   return false;
 }
 
+export function trustedWebSocketUpgradeOrigin(req: OriginCheckRequestLike): string | null {
+  const origin = parseOrigin(readHeader(req, "origin"));
+  return origin && trustedOriginsForRequest(req).has(origin) ? origin : null;
+}
+
+/**
+ * Local-trusted rule, shared by HTTP mutations and the live-events websocket:
+ * scripts and agents send no Origin and pass; a browser sends one (possibly
+ * empty or "null"), and it must be trusted.
+ */
+export function isOriginAbsentOrTrusted(req: OriginCheckRequestLike): boolean {
+  return readHeader(req, "origin") === undefined || trustedWebSocketUpgradeOrigin(req) !== null;
+}
+
 export function boardMutationGuard(): RequestHandler {
   return (req, res, next) => {
     if (SAFE_METHODS.has(req.method.toUpperCase())) {
@@ -56,14 +98,17 @@ export function boardMutationGuard(): RequestHandler {
       return;
     }
 
-    // Local-trusted mode and board bearer keys are not browser-session requests.
-    // In these modes, origin/referer headers can be absent; do not block those mutations.
-    if (req.actor.source === "local_implicit" || req.actor.source === "board_key") {
+    // Board bearer keys are not browser-session requests.
+    // Origin/referer headers can be absent; do not block those mutations.
+    if (req.actor.source === "board_key") {
       next();
       return;
     }
 
-    if (!isTrustedBoardMutationRequest(req)) {
+    const trusted = req.actor.source === "local_implicit"
+      ? isOriginAbsentOrTrusted(req)
+      : isTrustedBoardMutationRequest(req);
+    if (!trusted) {
       res.status(403).json({ error: "Board mutation requires trusted browser origin" });
       return;
     }

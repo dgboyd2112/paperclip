@@ -1,15 +1,21 @@
-import type { Request, RequestHandler } from "express";
+import type { RequestHandler } from "express";
+import { isTrustedProxyPeer, readHeader, type OriginCheckRequestLike } from "./board-mutation-guard.js";
 
 function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase();
   return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
 }
 
-function extractHostname(req: Request): string | null {
-  const forwardedHost = req.header("x-forwarded-host")?.split(",")[0]?.trim();
-  const hostHeader = req.header("host")?.trim();
+function extractHostname(req: OriginCheckRequestLike): string | null {
+  const forwardedHost = isTrustedProxyPeer(req)
+    ? readHeader(req, "x-forwarded-host")?.split(",")[0]?.trim()
+    : undefined;
+  const hostHeader = readHeader(req, "host")?.trim();
   const raw = forwardedHost || hostHeader;
   if (!raw) return null;
+  if (raw.includes("@") || /[\s/\\?#]/.test(raw)) {
+    return raw.toLowerCase();
+  }
 
   try {
     return new URL(`http://${raw}`).hostname.trim().toLowerCase();
@@ -40,6 +46,15 @@ export function resolvePrivateHostnameAllowSet(opts: { allowedHostnames: string[
   allowSet.add("127.0.0.1");
   allowSet.add("::1");
   return allowSet;
+}
+
+function isAllowedHostname(hostname: string, allowSet: Set<string>): boolean {
+  return isLoopbackHostname(hostname) || allowSet.has(hostname);
+}
+
+export function isPrivateHostnameAllowed(req: OriginCheckRequestLike, allowSet: Set<string>): boolean {
+  const hostname = extractHostname(req);
+  return hostname !== null && isAllowedHostname(hostname, allowSet);
 }
 
 function blockedHostnameMessage(hostname: string): string {
@@ -77,7 +92,7 @@ export function privateHostnameGuard(opts: {
       return;
     }
 
-    if (isLoopbackHostname(hostname) || allowSet.has(hostname)) {
+    if (isAllowedHostname(hostname, allowSet)) {
       next();
       return;
     }

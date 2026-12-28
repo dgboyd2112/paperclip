@@ -6,8 +6,12 @@ import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 function createApp(
   actorType: "board" | "agent",
   boardSource: "session" | "local_implicit" | "board_key" = "session",
+  trustProxy?: string,
 ) {
   const app = express();
+  if (trustProxy !== undefined) {
+    app.set("trust proxy", trustProxy);
+  }
   app.use(express.json());
   app.use((req, _res, next) => {
     req.actor = actorType === "board"
@@ -85,7 +89,7 @@ describe("boardMutationGuard", () => {
   });
 
   it("allows board mutations when x-forwarded-host matches origin", async () => {
-    const app = createApp("board");
+    const app = createApp("board", "session", "loopback");
     const res = await request(app)
       .post("/mutate")
       .set("Host", "127.0.0.1")
@@ -139,5 +143,61 @@ describe("boardMutationGuard", () => {
 
     expect(next).toHaveBeenCalledOnce();
     expect(res.status).not.toHaveBeenCalled();
+  });
+
+  it("ignores x-forwarded-host for board sessions when the peer is not a trusted proxy", async () => {
+    const app = createApp("board");
+    const res = await request(app)
+      .post("/mutate")
+      .set("Host", "127.0.0.1")
+      .set("X-Forwarded-Host", "evil.example.com")
+      .set("Origin", "https://evil.example.com")
+      .send({ ok: true });
+    expect(res.status).toBe(403);
+  });
+
+  describe("local implicit board with an Origin header", () => {
+    it.each([
+      ["localhost", "localhost:3100", "http://localhost:3100"],
+      ["127.0.0.1", "127.0.0.1:3100", "http://127.0.0.1:3100"],
+      ["the request's own Host on another port", "localhost:4321", "http://localhost:4321"],
+    ])("allows %s", async (_label, host, origin) => {
+      const app = createApp("board", "local_implicit");
+      const res = await request(app).post("/mutate").set("Host", host).set("Origin", origin).send({ ok: true });
+      expect(res.status).toBe(204);
+    });
+
+    it.each([
+      ["a foreign origin", { Origin: "http://evil.example.com" }],
+      ["another local port", { Origin: "http://localhost:9999" }],
+      ["the literal null origin", { Origin: "null" }],
+      ["an empty origin", { Origin: "" }],
+      ["a foreign origin with a trusted referer", {
+        Origin: "http://evil.example.com",
+        Referer: "http://localhost:3100/",
+      }],
+      ["a foreign origin with a matching x-forwarded-host", {
+        Origin: "http://evil.example.com",
+        "X-Forwarded-Host": "evil.example.com",
+      }],
+    ])("blocks %s", async (_label, headers) => {
+      const app = createApp("board", "local_implicit");
+      const res = await request(app)
+        .post("/mutate")
+        .set("Host", "localhost:3100")
+        .set(headers)
+        .send({ ok: true });
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual({ error: "Board mutation requires trusted browser origin" });
+    });
+  });
+
+  it("allows board bearer-key mutations with a foreign origin", async () => {
+    const app = createApp("board", "board_key");
+    const res = await request(app)
+      .post("/mutate")
+      .set("Origin", "http://evil.example.com")
+      .send({ ok: true });
+    expect(res.status).toBe(204);
   });
 });

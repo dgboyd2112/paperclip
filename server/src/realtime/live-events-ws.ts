@@ -7,7 +7,9 @@ import type { Db } from "@paperclipai/db";
 import { agentApiKeys, companyMemberships, instanceUserRoles } from "@paperclipai/db";
 import type { DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
+import { isOriginAbsentOrTrusted } from "../middleware/board-mutation-guard.js";
 import { logger } from "../middleware/logger.js";
+import { isPrivateHostnameAllowed, resolvePrivateHostnameAllowSet } from "../middleware/private-hostname-guard.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 
 interface WsSocket {
@@ -99,6 +101,7 @@ async function authorizeUpgrade(
   url: URL,
   opts: {
     deploymentMode: DeploymentMode;
+    hostnameAllowSet: Set<string>;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
   },
 ): Promise<UpgradeContext | null> {
@@ -109,6 +112,7 @@ async function authorizeUpgrade(
   // Browser board context has no bearer token in local_trusted and authenticated modes.
   if (!token) {
     if (opts.deploymentMode === "local_trusted") {
+      if (!isPrivateHostnameAllowed(req, opts.hostnameAllowSet) || !isOriginAbsentOrTrusted(req)) return null;
       return {
         companyId,
         actorType: "board",
@@ -180,9 +184,12 @@ export function setupLiveEventsWebSocketServer(
   db: Db,
   opts: {
     deploymentMode: DeploymentMode;
+    allowedHostnames: string[];
+    bindHost: string;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
   },
 ) {
+  const hostnameAllowSet = resolvePrivateHostnameAllowSet(opts);
   const wss = new WebSocketServer({ noServer: true });
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
@@ -248,6 +255,7 @@ export function setupLiveEventsWebSocketServer(
 
     void authorizeUpgrade(db, req, companyId, url, {
       deploymentMode: opts.deploymentMode,
+      hostnameAllowSet,
       resolveSessionFromHeaders: opts.resolveSessionFromHeaders,
     })
       .then((context) => {
