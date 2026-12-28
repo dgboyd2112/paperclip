@@ -649,6 +649,8 @@ export async function startServer(): Promise<StartedServer> {
   
   setupLiveEventsWebSocketServer(server, db as any, {
     deploymentMode: config.deploymentMode,
+    allowedHostnames: config.allowedHostnames,
+    bindHost: config.host,
     resolveSessionFromHeaders,
   });
 
